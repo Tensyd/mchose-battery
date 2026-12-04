@@ -3,6 +3,7 @@
 mod autostart;
 mod device;
 mod diagnose;
+mod refresh;
 mod tray;
 mod ui;
 

@@ -16,7 +16,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, TrackPopupMenu, WM_NULL,
 };
 
-use crate::device::{Reading, Snapshot};
+use crate::device::{DeviceKind, Reading, Snapshot};
 
 pub const WM_APP_TRAY: u32 = 0x8000;
 pub const MENU_SHOW_WINDOW: usize = 1001;
@@ -82,7 +82,11 @@ impl Tray {
                 return;
             }
 
-            for device in [&snapshot.mouse, &snapshot.keyboard, &snapshot.headset] {
+            let mut devices = snapshot.visible_devices().peekable();
+            if devices.peek().is_none() {
+                append_menu(menu, MF_STRING | MF_GRAYED, 0, snapshot.empty_label());
+            }
+            for device in devices {
                 append_menu(
                     menu,
                     MF_STRING | MF_GRAYED,
@@ -144,16 +148,23 @@ fn copy_tip(data: &mut NOTIFYICONDATAW, text: &str) {
 }
 
 pub fn tooltip_text(snapshot: &Snapshot) -> String {
-    if snapshot.initial {
-        return "MC Battery  |  正在读取设备…".to_string();
-    }
-
-    format!(
-        "MC Battery  |  鼠标 {}  ·  键盘 {}  ·  耳机 {}",
-        percent_label(&snapshot.mouse.reading),
-        percent_label(&snapshot.keyboard.reading),
-        percent_label(&snapshot.headset.reading),
-    )
+    let mut lines = snapshot
+        .visible_devices()
+        .map(|device| {
+            let label = match device.kind {
+                DeviceKind::Mouse => "鼠标",
+                DeviceKind::Keyboard => "键盘",
+                DeviceKind::Headset => "耳机",
+            };
+            format!("{label} {}", percent_label(&device.reading))
+        })
+        .peekable();
+    let summary = if lines.peek().is_none() {
+        snapshot.empty_label().to_owned()
+    } else {
+        lines.collect::<Vec<_>>().join("  ·  ")
+    };
+    format!("MC Battery  |  {summary}")
 }
 
 fn percent_label(reading: &Reading) -> String {
@@ -161,7 +172,7 @@ fn percent_label(reading: &Reading) -> String {
         Reading::Available(value) | Reading::Stale(value) => format!("{}%", value.percent),
         Reading::Unavailable(message) if message.contains("正在读取") => "读取中".to_string(),
         Reading::UnsupportedFirmware(version) => format!("--（固件 {version:04} 不支持读电量）"),
-        Reading::Unavailable(_) => "--".to_string(),
+        Reading::NotPresent | Reading::Unavailable(_) => "--".to_string(),
     }
 }
 
@@ -240,7 +251,7 @@ pub fn create_app_icon() -> HICON {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::{BatteryReading, DeviceKind, DeviceReading};
+    use crate::device::{BatteryReading, DeviceKind, DeviceReading, ScanStage};
 
     fn device(kind: DeviceKind, reading: Reading) -> DeviceReading {
         let model = match kind {
@@ -265,7 +276,7 @@ mod tests {
                 DeviceKind::Headset,
                 Reading::Unavailable("耳机未连接或已关闭".into()),
             ),
-            initial: false,
+            stage: ScanStage::Complete,
         }
     }
 
@@ -274,6 +285,29 @@ mod tests {
         let text = tooltip_text(&snapshot());
         assert_eq!(text, "MC Battery  |  鼠标 85%  ·  键盘 68%  ·  耳机 --");
         assert!(text.encode_utf16().count() < 128);
+    }
+
+    #[test]
+    fn tooltip_omits_missing_devices_but_keeps_detected_firmware_error() {
+        let mut state = snapshot();
+        state.mouse = device(DeviceKind::Mouse, Reading::NotPresent);
+        state.keyboard = device(DeviceKind::Keyboard, Reading::NotPresent);
+        state.headset = device(DeviceKind::Headset, Reading::UnsupportedFirmware(3));
+        assert_eq!(
+            tooltip_text(&state),
+            "MC Battery  |  耳机 --（固件 0003 不支持读电量）"
+        );
+
+        state.headset = device(DeviceKind::Headset, Reading::NotPresent);
+        assert_eq!(tooltip_text(&state), "MC Battery  |  未检测到支持的设备");
+    }
+
+    #[test]
+    fn tooltip_distinguishes_a_silent_start_from_an_active_read() {
+        assert_eq!(
+            tooltip_text(&Snapshot::waiting()),
+            "MC Battery  |  打开主窗口刷新电量"
+        );
     }
 
     #[test]

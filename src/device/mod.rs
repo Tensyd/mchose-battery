@@ -38,6 +38,8 @@ pub struct BatteryReading {
 pub enum Reading {
     Available(BatteryReading),
     Stale(BatteryReading),
+    /// A HID scan completed without finding this receiver.
+    NotPresent,
     Unavailable(String),
     UnsupportedFirmware(u16),
 }
@@ -79,15 +81,23 @@ impl DeviceReading {
     /// Builds a display-only reading for tests, without a device behind it.
     #[cfg(test)]
     pub fn from_parts(kind: DeviceKind, model: &'static str, reading: Reading) -> Self {
+        let identity = (reading != Reading::NotPresent).then(|| model.to_owned());
         Self {
             kind,
             model,
             reading,
-            identity: None,
+            identity,
             retain: RetainPolicy::Never,
             timed_out: false,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScanStage {
+    Waiting,
+    Loading,
+    Complete,
 }
 
 #[derive(Clone, Debug)]
@@ -95,16 +105,49 @@ pub struct Snapshot {
     pub mouse: DeviceReading,
     pub keyboard: DeviceReading,
     pub headset: DeviceReading,
-    pub initial: bool,
+    pub stage: ScanStage,
 }
 
 impl Snapshot {
+    pub fn visible_devices(&self) -> impl Iterator<Item = &DeviceReading> {
+        self.slots()
+            .into_iter()
+            .filter(|device| device.identity.is_some())
+    }
+
+    pub fn empty_label(&self) -> &'static str {
+        match self.stage {
+            ScanStage::Waiting => "打开主窗口刷新电量",
+            ScanStage::Loading => "正在读取设备…",
+            ScanStage::Complete
+                if self
+                    .slots()
+                    .iter()
+                    .all(|device| device.reading == Reading::NotPresent) =>
+            {
+                "未检测到支持的设备"
+            }
+            ScanStage::Complete => "暂时无法确认设备",
+        }
+    }
+
+    fn slots(&self) -> [&DeviceReading; 3] {
+        [&self.mouse, &self.keyboard, &self.headset]
+    }
+
+    pub fn waiting() -> Self {
+        Self {
+            stage: ScanStage::Waiting,
+            ..Self::loading()
+        }
+    }
+
     pub fn loading() -> Self {
         Self {
             mouse: DeviceReading::loading(DeviceKind::Mouse),
             keyboard: DeviceReading::loading(DeviceKind::Keyboard),
             headset: DeviceReading::loading(DeviceKind::Headset),
-            initial: true,
+            stage: ScanStage::Loading,
         }
     }
 }
@@ -114,11 +157,13 @@ pub fn read_snapshot() -> Snapshot {
 }
 
 fn read_all() -> Snapshot {
-    assemble(parallel_reads(|spec| read_with_own_api(spec, &SystemClock)))
+    assemble(parallel_reads(|spec, detected| {
+        read_with_own_api(spec, &SystemClock, detected)
+    }))
 }
 
 fn parallel_reads<T: Send + 'static>(
-    read: impl Fn(&'static DeviceSpec) -> T + Copy + Send + 'static,
+    read: impl Fn(&'static DeviceSpec, &dyn Fn(T)) -> T + Copy + Send + 'static,
 ) -> Vec<Option<T>> {
     let mut results: Vec<Option<T>> = SPECS.iter().map(|_| None).collect();
     let (sender, receiver) = mpsc::channel();
@@ -140,9 +185,11 @@ fn parallel_reads<T: Send + 'static>(
         let spawned = std::thread::Builder::new()
             .stack_size(96 * 1024)
             .spawn(move || {
-                let reading = read(spec);
+                let reading = read(spec, &|detected| {
+                    let _ = sender.send((index, detected, false));
+                });
                 OUTSTANDING_READS.fetch_sub(1, Ordering::Relaxed);
-                let _ = sender.send((index, reading));
+                let _ = sender.send((index, reading, true));
             });
         if spawned.is_ok() {
             started += 1;
@@ -153,10 +200,14 @@ fn parallel_reads<T: Send + 'static>(
     drop(sender);
 
     let deadline = Instant::now() + READ_DEADLINE;
-    for _ in 0..started {
+    let mut finished = 0;
+    while finished < started {
         let remaining = deadline.saturating_duration_since(Instant::now());
         match receiver.recv_timeout(remaining) {
-            Ok((index, reading)) => results[index] = Some(reading),
+            Ok((index, reading, complete)) => {
+                results[index] = Some(reading);
+                finished += usize::from(complete);
+            }
             // Out of time: whatever has not answered is reported as such, and the flag
             // that gates the next refresh is released by the caller as usual.
             Err(_) => break,
@@ -171,7 +222,7 @@ fn assemble(results: Vec<Option<DeviceReading>>) -> Snapshot {
         mouse: DeviceReading::loading(DeviceKind::Mouse),
         keyboard: DeviceReading::loading(DeviceKind::Keyboard),
         headset: DeviceReading::loading(DeviceKind::Headset),
-        initial: false,
+        stage: ScanStage::Complete,
     };
 
     for (index, result) in results.into_iter().enumerate() {
@@ -199,9 +250,13 @@ fn timed_out_reading(spec: &DeviceSpec) -> DeviceReading {
 
 /// Each thread opens its own hidapi instance: `HidApi` is not `Sync`, and sharing one would
 /// serialise the enumeration anyway.
-fn read_with_own_api(spec: &DeviceSpec, clock: &dyn Clock) -> DeviceReading {
+fn read_with_own_api(
+    spec: &DeviceSpec,
+    clock: &dyn Clock,
+    detected: &dyn Fn(DeviceReading),
+) -> DeviceReading {
     match HidApi::new() {
-        Ok(api) => read_one(&api, spec, clock),
+        Ok(api) => read_one(&api, spec, clock, detected),
         Err(error) => DeviceReading::resolved(
             spec,
             Reading::Unavailable(format!("HID 初始化失败：{error}")),
@@ -221,10 +276,14 @@ pub struct ProbeResult {
     pub outcome: Result<u8, ReadError>,
 }
 
-/// Locates and queries one device. A device that is not found, or whose interface cannot
-/// be opened, is never written to.
-fn probe_one(api: &HidApi, spec: &DeviceSpec, clock: &dyn Clock) -> ProbeResult {
-    let Some(info) = find(api, spec) else {
+/// Queries the previously located interface. Missing or unopened interfaces are never written to.
+fn probe_one(
+    api: &HidApi,
+    spec: &DeviceSpec,
+    info: Option<&DeviceInfo>,
+    clock: &dyn Clock,
+) -> ProbeResult {
+    let Some(info) = info else {
         return ProbeResult {
             model: spec.model,
             present: false,
@@ -322,8 +381,8 @@ fn detect_v9_receiver_version(
 
 /// Same bounded read path as the UI, but keeping the per-device diagnostic details.
 pub fn probe() -> Vec<ProbeResult> {
-    parallel_reads(|spec| match HidApi::new() {
-        Ok(api) => probe_one(&api, spec, &SystemClock),
+    parallel_reads(|spec, _| match HidApi::new() {
+        Ok(api) => probe_one(&api, spec, find(&api, spec), &SystemClock),
         Err(error) => ProbeResult {
             model: spec.model,
             present: false,
@@ -342,9 +401,22 @@ pub fn probe() -> Vec<ProbeResult> {
     .collect()
 }
 
-fn read_one(api: &HidApi, spec: &DeviceSpec, clock: &dyn Clock) -> DeviceReading {
-    let identity = find(api, spec).map(identity_of);
-    match probe_one(api, spec, clock).outcome {
+fn read_one(
+    api: &HidApi,
+    spec: &DeviceSpec,
+    clock: &dyn Clock,
+    detected: &dyn Fn(DeviceReading),
+) -> DeviceReading {
+    let info = find(api, spec);
+    let identity = info.map(identity_of);
+    // Capture presence before a driver call can hang. The final result replaces this
+    // fallback; if the deadline expires, the matched receiver still has a card.
+    if let Some(identity) = identity.clone() {
+        let mut fallback = timed_out_reading(spec);
+        fallback.identity = Some(identity);
+        detected(fallback);
+    }
+    match probe_one(api, spec, info, clock).outcome {
         Ok(percent) => DeviceReading::resolved(
             spec,
             Reading::Available(BatteryReading { percent }),
@@ -354,6 +426,7 @@ fn read_one(api: &HidApi, spec: &DeviceSpec, clock: &dyn Clock) -> DeviceReading
         Err(error) => {
             let timed_out = error.kind == ReadErrorKind::NoResponse;
             let reading = match error.kind {
+                ReadErrorKind::NotPresent => Reading::NotPresent,
                 ReadErrorKind::UnsupportedFirmware(version) => {
                     Reading::UnsupportedFirmware(version)
                 }
@@ -409,7 +482,7 @@ fn carry_slot(next: &mut DeviceReading, previous: &DeviceReading) {
     }
     let last = match &previous.reading {
         Reading::Available(reading) | Reading::Stale(reading) => reading,
-        Reading::Unavailable(_) | Reading::UnsupportedFirmware(_) => return,
+        Reading::NotPresent | Reading::Unavailable(_) | Reading::UnsupportedFirmware(_) => return,
     };
     next.reading = Reading::Stale(last.clone());
 }
@@ -485,6 +558,44 @@ mod tests {
     }
 
     #[test]
+    fn only_matching_receivers_are_visible_even_when_a_detected_device_cannot_read() {
+        let missing =
+            |kind| DeviceReading::resolved(spec::spec_for(kind), Reading::NotPresent, None, false);
+        let mouse = missing(DeviceKind::Mouse);
+        let keyboard = missing(DeviceKind::Keyboard);
+        let headset = device(
+            DeviceKind::Headset,
+            Reading::UnsupportedFirmware(3),
+            "headset",
+            false,
+        );
+        let next = snapshot(mouse.clone(), keyboard.clone(), headset);
+        assert_eq!(
+            next.visible_devices()
+                .map(|device| device.kind)
+                .collect::<Vec<_>>(),
+            [DeviceKind::Headset]
+        );
+
+        let none = snapshot(mouse, keyboard, missing(DeviceKind::Headset));
+        assert_eq!(none.visible_devices().count(), 0);
+        assert_eq!(none.empty_label(), "未检测到支持的设备");
+
+        let unknown = assemble(vec![None, None, None]);
+        assert_eq!(unknown.visible_devices().count(), 0);
+        assert_eq!(unknown.empty_label(), "暂时无法确认设备");
+    }
+
+    #[test]
+    fn interim_detection_does_not_count_as_a_completed_read() {
+        let results = parallel_reads(|spec, detected| {
+            detected(0);
+            1 + spec.kind as u8
+        });
+        assert_eq!(results, [Some(1), Some(2), Some(3)]);
+    }
+
+    #[test]
     fn a_timeout_does_not_reuse_the_previous_value() {
         let previous = snapshot(
             device(DeviceKind::Keyboard, reading(77), "wireless-1234", false),
@@ -537,7 +648,7 @@ mod tests {
             mouse,
             keyboard,
             headset,
-            initial: false,
+            stage: ScanStage::Complete,
         }
     }
 
