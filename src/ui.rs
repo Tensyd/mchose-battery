@@ -25,9 +25,10 @@ use windows_sys::Win32::UI::Input::Ime::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
     DispatchMessageW, GWLP_USERDATA, GetClientRect, GetCursorPos, GetMessageW, ICON_BIG,
-    ICON_SMALL, IDC_ARROW, IDC_HAND, IsWindow, LoadCursorW, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassW, RegisterWindowMessageW, SW_HIDE, SW_SHOW, SendMessageW, SetCursor,
-    SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage, WM_ACTIVATE, WM_CLOSE,
+    ICON_SMALL, IDC_ARROW, IDC_HAND, IsIconic, IsWindow, LoadCursorW, MSG, PostMessageW,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SW_HIDE, SW_RESTORE, SW_SHOW,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WM_ACTIVATE, WM_CLOSE,
     WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONUP,
     WM_NCCREATE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WNDCLASSW, WS_CAPTION,
     WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_VISIBLE,
@@ -39,7 +40,14 @@ use crate::tray::{MENU_EXIT, MENU_SHOW_WINDOW, Tray, WM_APP_TRAY, create_app_ico
 
 const APP_TITLE: &str = "MC Battery";
 const CLIENT_WIDTH: i32 = 430;
-const CLIENT_HEIGHT: i32 = 332;
+const CARD_PITCH: i32 = 92;
+const CARD_TOP: i32 = 46;
+const CARD_HEIGHT: i32 = 82;
+
+fn client_height(device_count: usize) -> i32 {
+    // The empty state occupies the same space as one card.
+    56 + device_count.max(1) as i32 * CARD_PITCH
+}
 const WM_APP_REFRESH: u32 = 0x8001;
 const WA_INACTIVE: usize = 0;
 
@@ -183,7 +191,7 @@ pub fn run(start_hidden: bool) {
             left: 0,
             top: 0,
             right: scale_units(CLIENT_WIDTH, scale),
-            bottom: scale_units(CLIENT_HEIGHT, scale),
+            bottom: scale_units(client_height(0), scale),
         };
         AdjustWindowRectExForDpi(&mut window_rect, style, 0, 0, dpi);
         let window_width = window_rect.right - window_rect.left;
@@ -371,10 +379,11 @@ unsafe extern "system" fn window_proc(
                 let snapshot = context(hwnd)
                     .and_then(|context| context.snapshot.lock().ok())
                     .map(|state| state.clone());
-                if let (Some(snapshot), Some(context)) = (snapshot, context_mut(hwnd))
-                    && let Some(tray) = &context.tray
-                {
-                    tray.update_tooltip(&snapshot);
+                if let Some(snapshot) = snapshot {
+                    if let Some(tray) = context(hwnd).and_then(|context| context.tray.as_ref()) {
+                        tray.update_tooltip(&snapshot);
+                    }
+                    resize_for_rows(hwnd, snapshot.visible_devices().count());
                 }
                 InvalidateRect(hwnd, std::ptr::null(), 0);
                 0
@@ -439,7 +448,18 @@ unsafe fn context_mut(hwnd: HWND) -> Option<&'static mut WindowContext> {
 
 unsafe fn show_main_window(hwnd: HWND) {
     unsafe {
-        ShowWindow(hwnd, SW_SHOW);
+        ShowWindow(
+            hwnd,
+            if IsIconic(hwnd) != 0 {
+                SW_RESTORE
+            } else {
+                SW_SHOW
+            },
+        );
+        let rows = context(hwnd)
+            .and_then(|context| context.snapshot.lock().ok())
+            .map_or(0, |snapshot| snapshot.visible_devices().count());
+        resize_for_rows(hwnd, rows);
         SetForegroundWindow(hwnd);
     }
 }
@@ -607,17 +627,30 @@ unsafe fn render(
         draw_logo(hdc, s(20.0, scale), s(15.0, scale), s(18.0, scale));
         draw_autostart(hdc, scale, autostart_enabled, switch_font);
 
-        for (index, device) in [&snapshot.mouse, &snapshot.keyboard, &snapshot.headset]
-            .into_iter()
-            .enumerate()
-        {
+        let mut devices = snapshot.visible_devices().peekable();
+        if devices.peek().is_none() {
+            draw_text(
+                hdc,
+                snapshot.empty_label(),
+                &mut rect(
+                    s(20.0, scale),
+                    s(CARD_TOP as f32, scale),
+                    s(390.0, scale),
+                    s(CARD_HEIGHT as f32, scale),
+                ),
+                card_title_font,
+                MUTED,
+                0x00000001 | 0x00000004 | 0x00000020,
+            );
+        }
+        for (index, device) in devices.enumerate() {
             draw_device_card(
                 hdc,
                 scale,
                 s(20.0, scale),
-                s(46.0 + index as f32 * 92.0, scale),
+                s((CARD_TOP + index as i32 * CARD_PITCH) as f32, scale),
                 s(390.0, scale),
-                s(82.0, scale),
+                s(CARD_HEIGHT as f32, scale),
                 device,
                 card_title_font,
                 percent_font,
@@ -654,10 +687,7 @@ fn window_scale(hwnd: HWND) -> f32 {
         };
         GetClientRect(hwnd, &mut client);
         let width = client.right.max(1);
-        let height = client.bottom.max(1);
-        (GetDpiForWindow(hwnd) as f32 / 96.0)
-            .min(width as f32 / CLIENT_WIDTH as f32)
-            .min(height as f32 / CLIENT_HEIGHT as f32)
+        (GetDpiForWindow(hwnd) as f32 / 96.0).min(width as f32 / CLIENT_WIDTH as f32)
     }
 }
 
@@ -1008,7 +1038,7 @@ unsafe fn draw_device_card(
                 FAINT,
                 reading.percent as f32 / 100.0,
             ),
-            Reading::Unavailable(_) | Reading::UnsupportedFirmware(_) => {
+            Reading::NotPresent | Reading::Unavailable(_) | Reading::UnsupportedFirmware(_) => {
                 ("--".to_string(), FAINT, 0.0)
             }
         };
@@ -1413,6 +1443,41 @@ fn screen_dpi() -> u32 {
     unsafe { GetDpiForSystem().max(96) }
 }
 
+fn resize_for_rows(hwnd: HWND, device_count: usize) {
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            return;
+        }
+        let dpi = GetDpiForWindow(hwnd).max(96);
+        let scale = dpi as f32 / 96.0;
+        let width = scale_units(CLIENT_WIDTH, scale);
+        let height = scale_units(client_height(device_count), scale);
+        let mut client = RECT::default();
+        if GetClientRect(hwnd, &mut client) != 0 && client.right == width && client.bottom == height
+        {
+            return;
+        }
+        let mut outer = RECT {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+        };
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+        if AdjustWindowRectExForDpi(&mut outer, style, 0, 0, dpi) != 0 {
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                outer.right - outer.left,
+                outer.bottom - outer.top,
+                SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+        }
+    }
+}
+
 fn resize_for_dpi(hwnd: HWND) {
     unsafe {
         let dpi = GetDpiForWindow(hwnd).max(96);
@@ -1422,7 +1487,7 @@ fn resize_for_dpi(hwnd: HWND) {
             left: 0,
             top: 0,
             right: scale_units(CLIENT_WIDTH, scale),
-            bottom: scale_units(CLIENT_HEIGHT, scale),
+            bottom: scale_units(client_height(0), scale),
         };
         AdjustWindowRectExForDpi(&mut rect, style, 0, 0, dpi);
         let width = rect.right - rect.left;
@@ -1444,6 +1509,23 @@ fn resize_for_dpi(hwnd: HWND) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_fits_the_detected_cards_without_gaps() {
+        assert_eq!(
+            (
+                client_height(0),
+                client_height(1),
+                client_height(2),
+                client_height(3)
+            ),
+            (148, 148, 240, 332)
+        );
+        assert_eq!(
+            client_height(3) - (CARD_TOP + 2 * CARD_PITCH + CARD_HEIGHT),
+            20
+        );
+    }
 
     #[test]
     fn switch_sits_in_the_header_row() {
