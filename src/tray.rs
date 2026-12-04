@@ -160,6 +160,7 @@ fn percent_label(reading: &Reading) -> String {
     match reading {
         Reading::Available(value) | Reading::Stale(value) => format!("{}%", value.percent),
         Reading::Unavailable(message) if message.contains("正在读取") => "读取中".to_string(),
+        Reading::UnsupportedFirmware(version) => format!("--（固件 {version:04} 不支持读电量）"),
         Reading::Unavailable(_) => "--".to_string(),
     }
 }

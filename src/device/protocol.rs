@@ -19,6 +19,8 @@ pub enum ReadErrorKind {
     NoResponse,
     /// A read failed outright, as opposed to timing out.
     ReadFailed,
+    /// A known receiver firmware does not expose a battery reading.
+    UnsupportedFirmware(u16),
 }
 
 impl ReadErrorKind {
@@ -29,6 +31,7 @@ impl ReadErrorKind {
             Self::RequestFailed => "请求发送失败",
             Self::NoResponse => "无响应",
             Self::ReadFailed => "读取失败",
+            Self::UnsupportedFirmware(_) => "不支持电量读取",
         }
     }
 }
@@ -65,6 +68,15 @@ impl ReadError {
         Self {
             kind: ReadErrorKind::NoResponse,
             detail: detail.into(),
+        }
+    }
+
+    pub fn unsupported_firmware(version: u16) -> Self {
+        Self {
+            kind: ReadErrorKind::UnsupportedFirmware(version),
+            detail: format!(
+                "接收器固件 {version:04} 不支持电量读取；请在 Windows 版 M HUB 检查接收器更新"
+            ),
         }
     }
 
@@ -301,7 +313,9 @@ impl Protocol for V9 {
             }
         }
 
-        Err(ReadError::no_response("耳机未连接或已关闭"))
+        Err(ReadError::no_response(
+            "耳机电量查询无响应；请确认耳机已连接，并在 Windows 版 M HUB 检查电量和接收器固件",
+        ))
     }
 }
 
@@ -581,7 +595,8 @@ mod tests {
         let clock = FakeClock::default();
         let error = V9.read(&mut link, &clock).unwrap_err();
         assert_eq!(error.kind, ReadErrorKind::NoResponse);
-        assert_eq!(error.detail, "耳机未连接或已关闭");
+        assert!(error.detail.contains("无响应"));
+        assert!(error.detail.contains("M HUB"));
         // Exactly one query goes out, and nothing is retried behind the user's back.
         assert_eq!(link.sent_outputs.len(), 1);
     }
