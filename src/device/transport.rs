@@ -28,17 +28,17 @@ impl Clock for SystemClock {
     }
 }
 
-pub struct SystemLink {
-    device: HidDevice,
+pub struct SystemLink<'a> {
+    device: &'a HidDevice,
 }
 
-impl SystemLink {
-    pub fn new(device: HidDevice) -> Self {
+impl<'a> SystemLink<'a> {
+    pub fn new(device: &'a HidDevice) -> Self {
         Self { device }
     }
 }
 
-impl Link for SystemLink {
+impl Link for SystemLink<'_> {
     fn send_feature(&mut self, report: &[u8]) -> Result<(), String> {
         self.device
             .send_feature_report(report)

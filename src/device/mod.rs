@@ -2,6 +2,7 @@ mod match_rules;
 mod protocol;
 mod spec;
 mod transport;
+mod v9_firmware;
 
 pub use match_rules::InterfaceFacts;
 pub use protocol::{ReadError, ReadErrorKind};
@@ -38,6 +39,7 @@ pub enum Reading {
     Available(BatteryReading),
     Stale(BatteryReading),
     Unavailable(String),
+    UnsupportedFirmware(u16),
 }
 
 #[derive(Clone, Debug)]
@@ -112,7 +114,13 @@ pub fn read_snapshot() -> Snapshot {
 }
 
 fn read_all() -> Snapshot {
-    let mut results: Vec<Option<DeviceReading>> = SPECS.iter().map(|_| None).collect();
+    assemble(parallel_reads(|spec| read_with_own_api(spec, &SystemClock)))
+}
+
+fn parallel_reads<T: Send + 'static>(
+    read: impl Fn(&'static DeviceSpec) -> T + Copy + Send + 'static,
+) -> Vec<Option<T>> {
+    let mut results: Vec<Option<T>> = SPECS.iter().map(|_| None).collect();
     let (sender, receiver) = mpsc::channel();
 
     // Queries are independent, so run them at the same time. Done one after another the
@@ -132,7 +140,7 @@ fn read_all() -> Snapshot {
         let spawned = std::thread::Builder::new()
             .stack_size(96 * 1024)
             .spawn(move || {
-                let reading = read_with_own_api(spec, &SystemClock);
+                let reading = read(spec);
                 OUTSTANDING_READS.fetch_sub(1, Ordering::Relaxed);
                 let _ = sender.send((index, reading));
             });
@@ -155,7 +163,7 @@ fn read_all() -> Snapshot {
         }
     }
 
-    assemble(results)
+    results
 }
 
 fn assemble(results: Vec<Option<DeviceReading>>) -> Snapshot {
@@ -238,12 +246,15 @@ fn probe_one(api: &HidApi, spec: &DeviceSpec, clock: &dyn Clock) -> ProbeResult 
         }
     };
 
-    let mut link = SystemLink::new(device);
-    let outcome = spec
-        .protocol
-        .implementation()
-        .read(&mut link, clock)
-        .map(|reading| reading.percent);
+    let outcome = read_battery(
+        spec,
+        || detect_v9_receiver_version(api, &device, spec, clock),
+        || {
+            spec.protocol
+                .implementation()
+                .read(&mut SystemLink::new(&device), clock)
+        },
+    );
 
     ProbeResult {
         model: spec.model,
@@ -252,16 +263,83 @@ fn probe_one(api: &HidApi, spec: &DeviceSpec, clock: &dyn Clock) -> ProbeResult 
     }
 }
 
-/// Performs one read-only query per supported device and returns structured results.
-///
-/// Used by `--diagnose --probe`: the snapshot machinery flattens errors into display
-/// text, but a bug report needs to tell "receiver missing" apart from "device asleep".
-pub fn probe() -> Result<Vec<ProbeResult>, String> {
-    let api = HidApi::new().map_err(|error| format!("HID 初始化失败：{error}"))?;
-    Ok(SPECS
-        .iter()
-        .map(|spec| probe_one(&api, spec, &SystemClock))
-        .collect())
+fn read_battery(
+    spec: &DeviceSpec,
+    unsupported_version: impl FnOnce() -> Option<u16>,
+    query: impl FnOnce() -> Result<BatteryReading, ReadError>,
+) -> Result<u8, ReadError> {
+    if spec.protocol == spec::ProtocolId::V9
+        && let Some(version) = unsupported_version()
+    {
+        return Err(ReadError::unsupported_firmware(version));
+    }
+    query().map(|reading| reading.percent)
+}
+
+/// Match the feature collection to the battery collection using the Windows container
+/// ID, never VID/PID alone. Do not send anything if the sibling is absent or ambiguous.
+fn detect_v9_receiver_version(
+    api: &HidApi,
+    battery: &hidapi::HidDevice,
+    spec: &DeviceSpec,
+    clock: &dyn Clock,
+) -> Option<u16> {
+    fn container(device: &hidapi::HidDevice) -> Option<u128> {
+        let id = device.get_container_id().ok()?;
+        let id = (u128::from(id.data1) << 96)
+            | (u128::from(id.data2) << 80)
+            | (u128::from(id.data3) << 64)
+            | u128::from(u64::from_be_bytes(id.data4));
+        // Null and the Windows computer container are not physical receiver IDs.
+        (!matches!(id, 0 | 0x00000000_0000_0000_ffff_ffffffffffff)).then_some(id)
+    }
+
+    let id = container(battery)?;
+    let mut siblings = api
+        .device_list()
+        .filter(|info| {
+            info.vendor_id() == spec.vendor_id
+                && info.product_id() == spec.product_id
+                && info.usage_page() == 0xFF22
+                && info.usage() == 1
+        })
+        .filter_map(|info| {
+            let device = info.open_device(api).ok()?;
+            (container(&device) == Some(id)).then_some(device)
+        });
+    let device = siblings.next()?;
+    if siblings.next().is_some() {
+        return None;
+    }
+
+    let mut descriptor = [0_u8; hidapi::MAX_REPORT_DESCRIPTOR_SIZE];
+    let len = device.get_report_descriptor(&mut descriptor).ok()?;
+    if len == descriptor.len() || !v9_firmware::has_version_report(descriptor.get(..len)?) {
+        return None;
+    }
+    v9_firmware::unsupported_version(&mut SystemLink::new(&device), clock)
+}
+
+/// Same bounded read path as the UI, but keeping the per-device diagnostic details.
+pub fn probe() -> Vec<ProbeResult> {
+    parallel_reads(|spec| match HidApi::new() {
+        Ok(api) => probe_one(&api, spec, &SystemClock),
+        Err(error) => ProbeResult {
+            model: spec.model,
+            present: false,
+            outcome: Err(ReadError::read_failed(format!("HID 初始化失败：{error}"))),
+        },
+    })
+    .into_iter()
+    .zip(&SPECS)
+    .map(|(result, spec)| {
+        result.unwrap_or_else(|| ProbeResult {
+            model: spec.model,
+            present: false,
+            outcome: Err(ReadError::no_response("读取超时，未能确认设备状态")),
+        })
+    })
+    .collect()
 }
 
 fn read_one(api: &HidApi, spec: &DeviceSpec, clock: &dyn Clock) -> DeviceReading {
@@ -275,12 +353,13 @@ fn read_one(api: &HidApi, spec: &DeviceSpec, clock: &dyn Clock) -> DeviceReading
         ),
         Err(error) => {
             let timed_out = error.kind == ReadErrorKind::NoResponse;
-            DeviceReading::resolved(
-                spec,
-                Reading::Unavailable(error.detail),
-                identity,
-                timed_out,
-            )
+            let reading = match error.kind {
+                ReadErrorKind::UnsupportedFirmware(version) => {
+                    Reading::UnsupportedFirmware(version)
+                }
+                _ => Reading::Unavailable(error.detail),
+            };
+            DeviceReading::resolved(spec, reading, identity, timed_out)
         }
     }
 }
@@ -330,7 +409,7 @@ fn carry_slot(next: &mut DeviceReading, previous: &DeviceReading) {
     }
     let last = match &previous.reading {
         Reading::Available(reading) | Reading::Stale(reading) => reading,
-        Reading::Unavailable(_) => return,
+        Reading::Unavailable(_) | Reading::UnsupportedFirmware(_) => return,
     };
     next.reading = Reading::Stale(last.clone());
 }
@@ -338,6 +417,38 @@ fn carry_slot(next: &mut DeviceReading, previous: &DeviceReading) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn known_legacy_v9_receiver_never_sends_the_battery_query() {
+        let result = read_battery(
+            spec::spec_for(DeviceKind::Headset),
+            || Some(3),
+            || panic!("unsupported receiver must not be queried"),
+        );
+        let error = result.unwrap_err();
+        assert_eq!(error.kind, ReadErrorKind::UnsupportedFirmware(3));
+        assert!(error.detail.contains("0003"));
+    }
+
+    #[test]
+    fn unknown_v9_firmware_and_other_devices_keep_normal_reads() {
+        assert_eq!(
+            read_battery(
+                spec::spec_for(DeviceKind::Headset),
+                || None,
+                || Ok(BatteryReading { percent: 80 })
+            ),
+            Ok(80)
+        );
+        assert_eq!(
+            read_battery(
+                spec::spec_for(DeviceKind::Mouse),
+                || panic!("not V9"),
+                || Ok(BatteryReading { percent: 60 })
+            ),
+            Ok(60)
+        );
+    }
 
     #[test]
     fn results_land_in_their_own_slots() {

@@ -309,18 +309,7 @@ pub fn run(probe: bool) {
 
     // Only an explicit `--probe` reads devices, and even then only the supported models:
     // unknown interfaces are never opened or written to.
-    let results = if probe {
-        match crate::device::probe() {
-            Ok(results) => Some(results),
-            Err(error) => {
-                message_box(&format!("{error}\n\n电量查询未完成。"), true);
-                return;
-            }
-        }
-    } else {
-        None
-    };
-
+    let results = probe.then(crate::device::probe);
     let report = format_report(
         &entries,
         env!("CARGO_PKG_VERSION"),

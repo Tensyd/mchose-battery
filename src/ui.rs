@@ -1008,7 +1008,9 @@ unsafe fn draw_device_card(
                 FAINT,
                 reading.percent as f32 / 100.0,
             ),
-            Reading::Unavailable(_) => ("--".to_string(), FAINT, 0.0),
+            Reading::Unavailable(_) | Reading::UnsupportedFirmware(_) => {
+                ("--".to_string(), FAINT, 0.0)
+            }
         };
 
         let icon_size = s(46.0, scale);
@@ -1053,6 +1055,22 @@ unsafe fn draw_device_card(
 
         let bar_left = left + s(74.0, scale);
         let bar_right = left + width - s(122.0, scale);
+        if let Reading::UnsupportedFirmware(version) = device.reading {
+            draw_text(
+                hdc,
+                &format!("固件 {version:04} 不支持读电量"),
+                &mut rect(
+                    bar_left,
+                    top + s(44.0, scale),
+                    bar_right - bar_left,
+                    s(23.0, scale),
+                ),
+                title_font,
+                FAINT,
+                0x00000000,
+            );
+            return;
+        }
         let bar_top = top + s(50.0, scale);
         let bar_height = s(6.5, scale);
         draw_smooth_bar(
