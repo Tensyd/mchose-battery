@@ -251,7 +251,7 @@ pub fn create_app_icon() -> HICON {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::{BatteryReading, DeviceKind, DeviceReading};
+    use crate::device::{BatteryReading, DeviceKind, DeviceReading, ScanStage};
 
     fn device(kind: DeviceKind, reading: Reading) -> DeviceReading {
         let model = match kind {
@@ -276,7 +276,7 @@ mod tests {
                 DeviceKind::Headset,
                 Reading::Unavailable("耳机未连接或已关闭".into()),
             ),
-            initial: false,
+            stage: ScanStage::Complete,
         }
     }
 
@@ -300,6 +300,14 @@ mod tests {
 
         state.headset = device(DeviceKind::Headset, Reading::NotPresent);
         assert_eq!(tooltip_text(&state), "MC Battery  |  未检测到支持的设备");
+    }
+
+    #[test]
+    fn tooltip_distinguishes_a_silent_start_from_an_active_read() {
+        assert_eq!(
+            tooltip_text(&Snapshot::waiting()),
+            "MC Battery  |  打开主窗口刷新电量"
+        );
     }
 
     #[test]

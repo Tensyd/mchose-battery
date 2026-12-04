@@ -93,12 +93,19 @@ impl DeviceReading {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScanStage {
+    Waiting,
+    Loading,
+    Complete,
+}
+
 #[derive(Clone, Debug)]
 pub struct Snapshot {
     pub mouse: DeviceReading,
     pub keyboard: DeviceReading,
     pub headset: DeviceReading,
-    pub initial: bool,
+    pub stage: ScanStage,
 }
 
 impl Snapshot {
@@ -109,16 +116,18 @@ impl Snapshot {
     }
 
     pub fn empty_label(&self) -> &'static str {
-        if self.initial {
-            "正在读取设备…"
-        } else if self
-            .slots()
-            .iter()
-            .all(|device| device.reading == Reading::NotPresent)
-        {
-            "未检测到支持的设备"
-        } else {
-            "暂时无法确认设备"
+        match self.stage {
+            ScanStage::Waiting => "打开主窗口刷新电量",
+            ScanStage::Loading => "正在读取设备…",
+            ScanStage::Complete
+                if self
+                    .slots()
+                    .iter()
+                    .all(|device| device.reading == Reading::NotPresent) =>
+            {
+                "未检测到支持的设备"
+            }
+            ScanStage::Complete => "暂时无法确认设备",
         }
     }
 
@@ -126,12 +135,19 @@ impl Snapshot {
         [&self.mouse, &self.keyboard, &self.headset]
     }
 
+    pub fn waiting() -> Self {
+        Self {
+            stage: ScanStage::Waiting,
+            ..Self::loading()
+        }
+    }
+
     pub fn loading() -> Self {
         Self {
             mouse: DeviceReading::loading(DeviceKind::Mouse),
             keyboard: DeviceReading::loading(DeviceKind::Keyboard),
             headset: DeviceReading::loading(DeviceKind::Headset),
-            initial: true,
+            stage: ScanStage::Loading,
         }
     }
 }
@@ -206,7 +222,7 @@ fn assemble(results: Vec<Option<DeviceReading>>) -> Snapshot {
         mouse: DeviceReading::loading(DeviceKind::Mouse),
         keyboard: DeviceReading::loading(DeviceKind::Keyboard),
         headset: DeviceReading::loading(DeviceKind::Headset),
-        initial: false,
+        stage: ScanStage::Complete,
     };
 
     for (index, result) in results.into_iter().enumerate() {
@@ -632,7 +648,7 @@ mod tests {
             mouse,
             keyboard,
             headset,
-            initial: false,
+            stage: ScanStage::Complete,
         }
     }
 

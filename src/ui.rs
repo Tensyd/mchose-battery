@@ -24,18 +24,20 @@ use windows_sys::Win32::UI::Input::Ime::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, GWLP_USERDATA, GetClientRect, GetCursorPos, GetMessageW, ICON_BIG,
-    ICON_SMALL, IDC_ARROW, IDC_HAND, IsIconic, IsWindow, LoadCursorW, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SW_HIDE, SW_RESTORE, SW_SHOW,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW, SetCursor, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WM_ACTIVATE, WM_CLOSE,
-    WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONUP,
-    WM_NCCREATE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON, WNDCLASSW, WS_CAPTION,
-    WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_VISIBLE,
+    DispatchMessageW, GWLP_USERDATA, GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW,
+    ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, IsIconic, IsWindow, IsWindowVisible, KillTimer,
+    LoadCursorW, MB_ICONWARNING, MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+    SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, TranslateMessage, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONUP, WM_NCCREATE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SETICON, WM_TIMER, WNDCLASSW, WS_CAPTION, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
+    WS_VISIBLE,
 };
 
 use crate::autostart;
-use crate::device::{DeviceKind, Reading, Snapshot, carry_forward, read_snapshot};
+use crate::device::{DeviceKind, Reading, ScanStage, Snapshot, carry_forward, read_snapshot};
+use crate::refresh::{BACKGROUND_INTERVAL_MS, RefreshMode, RefreshTrigger};
 use crate::tray::{MENU_EXIT, MENU_SHOW_WINDOW, Tray, WM_APP_TRAY, create_app_icon};
 
 const APP_TITLE: &str = "MC Battery";
@@ -49,6 +51,7 @@ fn client_height(device_count: usize) -> i32 {
     56 + device_count.max(1) as i32 * CARD_PITCH
 }
 const WM_APP_REFRESH: u32 = 0x8001;
+const BATTERY_TIMER: usize = 1;
 const WA_INACTIVE: usize = 0;
 
 /// Header wordmark from mchose.com.cn, pre-composited on the window background.
@@ -78,6 +81,9 @@ const SWITCH_WIDTH: f32 = 38.0;
 const SWITCH_HEIGHT: f32 = 20.0;
 const SWITCH_TOP: f32 = 14.0;
 const SWITCH_RIGHT: f32 = 410.0;
+const REFRESH_LEFT: f32 = 188.0;
+const REFRESH_BUTTON_WIDTH: f32 = 49.0;
+const REFRESH_BUTTON_GAP: f32 = 3.0;
 
 const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
@@ -88,6 +94,7 @@ struct WindowContext {
     hwnd: HWND,
     tray: Option<Tray>,
     autostart: bool,
+    refresh_mode: RefreshMode,
     surface: Surface,
 }
 
@@ -160,7 +167,7 @@ pub fn run(start_hidden: bool) {
     let taskbar_created = unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) };
     TASKBAR_CREATED.store(taskbar_created, Ordering::Relaxed);
 
-    let snapshot = Arc::new(Mutex::new(Snapshot::loading()));
+    let snapshot = Arc::new(Mutex::new(Snapshot::waiting()));
     let class_name = wide("MchoseBatteryWindow");
     let title = wide(APP_TITLE);
 
@@ -206,6 +213,7 @@ pub fn run(start_hidden: bool) {
             hwnd: std::ptr::null_mut(),
             tray: None,
             autostart: autostart::is_enabled(),
+            refresh_mode: RefreshMode::load(),
             surface: Surface::empty(),
         });
         let context_ptr = Box::into_raw(context);
@@ -252,7 +260,17 @@ pub fn run(start_hidden: bool) {
         (*context_ptr).tray = Tray::new(hwnd, &loading);
         InvalidateRect(hwnd, std::ptr::null(), 1);
 
-        request_refresh(hwnd);
+        if (*context_ptr).refresh_mode == RefreshMode::Background {
+            if start_battery_timer(hwnd) {
+                request_refresh(hwnd, RefreshTrigger::BackgroundTimer);
+            } else {
+                (*context_ptr).refresh_mode = RefreshMode::Foreground;
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                request_refresh(hwnd, RefreshTrigger::Foreground);
+            }
+        } else if !start_hidden {
+            request_refresh(hwnd, RefreshTrigger::Foreground);
+        }
         pump_messages();
     }
 }
@@ -267,26 +285,40 @@ unsafe fn pump_messages() {
     }
 }
 
-/// Reads the devices exactly once, then goes quiet again. Nothing polls on a timer.
-fn request_refresh(hwnd: HWND) {
-    if REFRESHING.swap(true, Ordering::AcqRel) {
+/// One bounded read per accepted trigger. A foreground request and a timer tick
+/// share the same guard, so they never put concurrent pressure on a receiver.
+fn request_refresh(hwnd: HWND, trigger: RefreshTrigger) {
+    let Some(context) = (unsafe { context(hwnd) }) else {
+        return;
+    };
+    let foreground = unsafe {
+        IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 && GetForegroundWindow() == hwnd
+    };
+    if !context.refresh_mode.allows(trigger, foreground) || REFRESHING.swap(true, Ordering::AcqRel)
+    {
         return;
     }
-    let snapshot = match unsafe { context(hwnd) } {
-        Some(context) => context.snapshot.clone(),
-        None => {
-            REFRESHING.store(false, Ordering::Release);
-            return;
+    let snapshot = context.snapshot.clone();
+    let starting = if let Ok(mut state) = snapshot.lock()
+        && state.stage == ScanStage::Waiting
+    {
+        state.stage = ScanStage::Loading;
+        unsafe {
+            InvalidateRect(hwnd, std::ptr::null(), 0);
         }
+        true
+    } else {
+        false
     };
 
     let hwnd_value = hwnd as usize;
     // A small stack keeps the one-shot reader from committing the default two megabytes.
+    let worker_snapshot = snapshot.clone();
     let spawn = std::thread::Builder::new()
         .stack_size(96 * 1024)
         .spawn(move || {
             let mut next = read_snapshot();
-            if let Ok(mut state) = snapshot.lock() {
+            if let Ok(mut state) = worker_snapshot.lock() {
                 carry_forward(&mut next, &state);
                 *state = next;
             }
@@ -300,6 +332,9 @@ fn request_refresh(hwnd: HWND) {
             }
         });
     if spawn.is_err() {
+        if starting && let Ok(mut state) = snapshot.lock() {
+            state.stage = ScanStage::Waiting;
+        }
         REFRESHING.store(false, Ordering::Release);
     }
 }
@@ -335,7 +370,7 @@ unsafe extern "system" fn window_proc(
                     // The Run entry can change behind our back (registry editor, another
                     // copy of the program); a switch that lies is worse than no switch.
                     sync_autostart(hwnd);
-                    request_refresh(hwnd);
+                    request_refresh(hwnd, RefreshTrigger::Foreground);
                 }
                 0
             }
@@ -343,7 +378,10 @@ unsafe extern "system" fn window_proc(
                 let mut pt = POINT { x: 0, y: 0 };
                 GetCursorPos(&mut pt);
                 ScreenToClient(hwnd, &mut pt);
-                if hit_autostart_toggle(pt.x, pt.y, window_scale(hwnd)) {
+                let scale = window_scale(hwnd);
+                if hit_autostart_toggle(pt.x, pt.y, scale)
+                    || refresh_button_at(pt.x, pt.y, scale).is_some()
+                {
                     let hand = LoadCursorW(std::ptr::null_mut(), IDC_HAND);
                     SetCursor(hand);
                     1
@@ -354,11 +392,18 @@ unsafe extern "system" fn window_proc(
             WM_LBUTTONUP => {
                 let x = (lparam as u32 & 0xFFFF) as u16 as i16 as i32;
                 let y = ((lparam as u32 >> 16) & 0xFFFF) as u16 as i16 as i32;
-                if hit_autostart_toggle(x, y, window_scale(hwnd)) {
+                let scale = window_scale(hwnd);
+                if let Some(mode) = refresh_button_at(x, y, scale) {
+                    select_refresh_mode(hwnd, mode);
+                } else if hit_autostart_toggle(x, y, scale) {
                     toggle_autostart(hwnd);
                 } else {
-                    request_refresh(hwnd);
+                    request_refresh(hwnd, RefreshTrigger::Foreground);
                 }
+                0
+            }
+            WM_TIMER if wparam == BATTERY_TIMER => {
+                request_refresh(hwnd, RefreshTrigger::BackgroundTimer);
                 0
             }
             WM_DPICHANGED => {
@@ -412,6 +457,7 @@ unsafe extern "system" fn window_proc(
                 0
             }
             WM_DESTROY => {
+                KillTimer(hwnd, BATTERY_TIMER);
                 let pointer = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 if pointer != 0 {
                     drop(Box::from_raw(pointer as *mut WindowContext));
@@ -523,7 +569,7 @@ unsafe fn paint(hwnd: HWND) {
     let height = client.bottom.max(1);
 
     let scale = window_scale(hwnd);
-    let (snapshot, autostart_enabled) = match unsafe { context(hwnd) } {
+    let (snapshot, autostart_enabled, refresh_mode) = match unsafe { context(hwnd) } {
         Some(context) => (
             context
                 .snapshot
@@ -531,8 +577,9 @@ unsafe fn paint(hwnd: HWND) {
                 .map(|state| state.clone())
                 .unwrap_or_else(|_| Snapshot::loading()),
             context.autostart,
+            context.refresh_mode,
         ),
-        None => (Snapshot::loading(), false),
+        None => (Snapshot::loading(), false, RefreshMode::default()),
     };
 
     unsafe {
@@ -545,6 +592,7 @@ unsafe fn paint(hwnd: HWND) {
                 scale,
                 &snapshot,
                 autostart_enabled,
+                refresh_mode,
                 context.surface.card_title,
                 context.surface.percent,
                 context.surface.switch,
@@ -617,6 +665,7 @@ unsafe fn render(
     scale: f32,
     snapshot: &Snapshot,
     autostart_enabled: bool,
+    refresh_mode: RefreshMode,
     card_title_font: HFONT,
     percent_font: HFONT,
     switch_font: HFONT,
@@ -625,6 +674,7 @@ unsafe fn render(
         fill_rect(hdc, 0, 0, width, height, BG);
 
         draw_logo(hdc, s(20.0, scale), s(15.0, scale), s(18.0, scale));
+        draw_refresh_mode(hdc, scale, refresh_mode, switch_font);
         draw_autostart(hdc, scale, autostart_enabled, switch_font);
 
         let mut devices = snapshot.visible_devices().peekable();
@@ -658,6 +708,121 @@ unsafe fn render(
         }
     }
     let _ = height;
+}
+
+fn refresh_button_rect(mode: RefreshMode, scale: f32) -> (i32, i32, i32, i32) {
+    let left = match mode {
+        RefreshMode::Foreground => REFRESH_LEFT,
+        RefreshMode::Background => REFRESH_LEFT + REFRESH_BUTTON_WIDTH + REFRESH_BUTTON_GAP,
+    };
+    (
+        s(left, scale),
+        s(SWITCH_TOP, scale),
+        s(left + REFRESH_BUTTON_WIDTH, scale),
+        s(SWITCH_TOP + SWITCH_HEIGHT, scale),
+    )
+}
+
+fn refresh_button_at(x: i32, y: i32, scale: f32) -> Option<RefreshMode> {
+    [RefreshMode::Foreground, RefreshMode::Background]
+        .into_iter()
+        .find(|&mode| {
+            let (left, top, right, bottom) = refresh_button_rect(mode, scale);
+            (left..right).contains(&x) && (top..bottom).contains(&y)
+        })
+}
+
+fn start_battery_timer(hwnd: HWND) -> bool {
+    unsafe { SetTimer(hwnd, BATTERY_TIMER, BACKGROUND_INTERVAL_MS, None) != 0 }
+}
+
+fn select_refresh_mode(hwnd: HWND, mode: RefreshMode) {
+    let Some(previous) = (unsafe { context(hwnd) }).map(|state| state.refresh_mode) else {
+        return;
+    };
+    if previous == mode {
+        return;
+    }
+    let starting = mode == RefreshMode::Background;
+    if starting && !start_battery_timer(hwnd) {
+        refresh_change_failed(hwnd, "无法启动后台刷新，已保留前台模式。");
+        return;
+    }
+    if !mode.save() {
+        if starting {
+            unsafe {
+                KillTimer(hwnd, BATTERY_TIMER);
+            }
+        }
+        refresh_change_failed(hwnd, "无法保存刷新模式，已保留原来的模式。");
+        return;
+    }
+    if let Some(state) = unsafe { context_mut(hwnd) } {
+        state.refresh_mode = mode;
+    }
+    if !starting {
+        unsafe {
+            KillTimer(hwnd, BATTERY_TIMER);
+        }
+    }
+    unsafe {
+        InvalidateRect(hwnd, std::ptr::null(), 0);
+    }
+    if starting {
+        request_refresh(hwnd, RefreshTrigger::BackgroundTimer);
+    }
+}
+
+fn refresh_change_failed(hwnd: HWND, message: &str) {
+    unsafe {
+        MessageBoxW(
+            hwnd,
+            wide(message).as_ptr(),
+            wide(APP_TITLE).as_ptr(),
+            MB_ICONWARNING,
+        );
+    }
+}
+
+unsafe fn draw_refresh_mode(hdc: HDC, scale: f32, selected: RefreshMode, font: HFONT) {
+    let top = s(SWITCH_TOP, scale);
+    let height = s(SWITCH_HEIGHT, scale);
+    unsafe {
+        draw_text(
+            hdc,
+            "刷新",
+            &mut rect(s(149.0, scale), top, s(34.0, scale), height),
+            font,
+            MUTED,
+            0x00000001 | 0x00000004,
+        );
+        for (mode, label) in [
+            (RefreshMode::Foreground, "前台"),
+            (RefreshMode::Background, "后台"),
+        ] {
+            let (left, top, right, bottom) = refresh_button_rect(mode, scale);
+            let active = selected == mode;
+            draw_rounded_rect(
+                hdc,
+                left,
+                top,
+                right,
+                bottom,
+                s(6.0, scale),
+                if active { ACCENT_SOFT } else { CARD },
+                if active { ACCENT_BORDER } else { BORDER },
+                scale,
+            );
+            draw_text(
+                hdc,
+                label,
+                &mut rect(left, top, right - left, bottom - top),
+                font,
+                if active { ACCENT } else { MUTED },
+                0x00000001 | 0x00000004,
+            );
+        }
+    }
 }
 
 fn switch_rect(scale: f32) -> (i32, i32, i32, i32) {
@@ -1525,6 +1690,19 @@ mod tests {
             client_height(3) - (CARD_TOP + 2 * CARD_PITCH + CARD_HEIGHT),
             20
         );
+    }
+
+    #[test]
+    fn refresh_mode_buttons_are_separate_from_autostart_at_each_dpi() {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            for mode in [RefreshMode::Foreground, RefreshMode::Background] {
+                let (left, top, right, bottom) = refresh_button_rect(mode, scale);
+                let (x, y) = ((left + right) / 2, (top + bottom) / 2);
+                assert_eq!(refresh_button_at(x, y, scale), Some(mode));
+                assert!(!hit_autostart_toggle(x, y, scale));
+                assert_eq!(refresh_button_at(x, bottom, scale), None);
+            }
+        }
     }
 
     #[test]
